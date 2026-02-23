@@ -1,0 +1,1070 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>3 · 5 · 11</title>
+<style>
+* { margin:0; padding:0; box-sizing:border-box; }
+html,body { width:100%; height:100%; background:#000; overflow:hidden; }
+canvas { display:block; width:100vw; height:100vh; }
+#btn {
+  position:fixed; bottom:28px; left:50%; transform:translateX(-50%);
+  background:none; border:1px solid rgba(255,255,255,0.15);
+  color:rgba(255,255,255,0.3); font-family:monospace; font-size:10px;
+  letter-spacing:0.45em; padding:8px 22px; cursor:pointer;
+  transition:all 0.5s; z-index:10;
+}
+#btn:hover { border-color:rgba(255,255,255,0.6); color:rgba(255,255,255,0.8); }
+#btn.live  { border-color:rgba(255,255,255,0.3); color:rgba(255,255,255,0.5); }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<button id="btn" onclick="toggle()">start</button>
+<script>
+
+// ═══════════════════════════════════════════════════════════════════
+// CANVAS
+// ═══════════════════════════════════════════════════════════════════
+const cv = document.getElementById('c');
+const g  = cv.getContext('2d');
+let W, H, cx, cy, minD;
+
+function resize() {
+  W = cv.width  = window.innerWidth;
+  H = cv.height = window.innerHeight;
+  cx = W/2; cy = H/2; minD = Math.min(W,H);
+}
+resize();
+window.addEventListener('resize', resize);
+
+// ═══════════════════════════════════════════════════════════════════
+// VISUAL — Ink drops diffusing in water
+// ═══════════════════════════════════════════════════════════════════
+//
+// Each note event drops one ink blob onto the canvas.
+// Each blob:
+//   — starts as a small bright dot
+//   — slowly expands outward (diffusion)
+//   — fades as it grows, like ink bleeding into wet paper
+//   — has a soft radial gradient edge, not a hard circle
+//
+// Blobs are drawn with 'screen' composite so overlapping colours
+// mix additively — dense passages bloom brighter.
+// Canvas fades very slowly so old blobs ghost through.
+// No particles, no motion — pure expansion and fade.
+
+const VOICE_HUES = [210, 270, 185, 35, 320, 160];
+let hueTargets   = [210, 210, 210];
+let hue          = 210;
+let canvasAngle  = 0;
+let breathe      = 0.0;
+let breatheDecay = 0.988;
+let bgHue        = 220;
+
+// Each ink drop: { x, y, r, maxR, hue, sat, lum, alpha, born, life }
+const drops = [];
+const MAX_DROPS = 180;
+
+function noteKick(vi, midi, dur) {
+  const midiLo = 38, midiHi = 93;
+  const t = Math.max(0, Math.min(1, (midi - midiLo) / (midiHi - midiLo)));
+
+  const vHue   = VOICE_HUES[vi] !== undefined ? VOICE_HUES[vi] : 210;
+  const modalH = (vi < 3 && hueTargets) ? hueTargets[vi] + (vHue - 210) : vHue;
+  hue += (modalH - hue) * 0.2;
+
+  breathe = Math.min(1.0, breathe + 0.08 + t * 0.12);
+
+  // Drop position: loosely follows the Lissajous geometry so placement
+  // isn't purely random — scatter within a soft ellipse
+  const angle  = Math.random() * Math.PI * 2;
+  const spread = minD * (0.30 + t * 0.28);
+  const r      = Math.sqrt(Math.random()) * spread;  // uniform disk
+  const ox     = Math.cos(angle) * r;
+  const oy     = Math.sin(angle) * r;
+
+  // Higher pitch = larger, brighter drop
+  const maxR = 55 + t * 100 + dur * 14;
+  const life = 6000 + t * 8000 + dur * 3000;
+
+  // Each drop gets its own rotation speed — spread of ~5x between slowest/fastest
+  const rotSpeed = 0.0006 + Math.random() * 0.0024;
+  const rotDir   = Math.random() < 0.5 ? 1 : -1;
+
+  drops.push({
+    x: cx + ox, y: cy + oy,
+    r: 2,
+    maxR,
+    hue: (modalH + (Math.random()-0.5)*25 + 360) % 360,
+    sat: 55 + t * 30,
+    lum: 48 + t * 22,
+    alpha: 0.7 + t * 0.25,
+    born: performance.now(),
+    life,
+    rotSpeed: rotSpeed * rotDir,
+  });
+
+  while (drops.length > MAX_DROPS) drops.shift();
+}
+
+let visRunning = false;
+let lastFrame  = 0;
+let frameN     = 0;
+
+function renderLoop(ts) {
+  if (!visRunning) return;
+  requestAnimationFrame(renderLoop);
+  const dt = Math.min((ts - lastFrame) / 16.67, 3);
+  lastFrame = ts;
+  frameN++;
+
+  breathe *= Math.pow(breatheDecay, dt);
+  bgHue   += ((hueTargets ? hueTargets.reduce((a,b)=>a+b,0)/3 : 220) - bgHue) * 0.002 * dt;
+
+  // Very slow fade — ink ghost persists a long time
+  g.globalCompositeOperation = 'source-over';
+  canvasAngle += 0.00008 * dt;  // very slow rotation
+  g.fillStyle = 'rgba(0,0,0,0.008)';
+  g.fillRect(0, 0, W, H);
+
+  const now = performance.now();
+
+  // Draw drops with screen blending — colours bloom where they overlap
+  g.globalCompositeOperation = 'screen';
+
+  for (let i = drops.length - 1; i >= 0; i--) {
+    const d   = drops[i];
+    const age = now - d.born;
+    if (age > d.life) { drops.splice(i, 1); continue; }
+
+    // Expand radius over lifetime — slow at first, then settling
+    const frac   = age / d.life;
+    d.r = 2 + (d.maxR - 2) * (1 - Math.pow(1 - frac, 0.35));
+
+    // Rotate drop position around centre
+    const cosA = Math.cos(d.rotSpeed * dt), sinA = Math.sin(d.rotSpeed * dt);
+    const rx = d.x - cx, ry = d.y - cy;
+    d.x = cx + rx * cosA - ry * sinA;
+    d.y = cy + rx * sinA + ry * cosA;
+
+    // Alpha: bright early, fades as it spreads
+    const a = d.alpha * Math.pow(1 - frac, 1.4);
+    if (a < 0.004) { drops.splice(i, 1); continue; }
+
+    // Soft radial gradient — bright hot core, diffuse edge
+    const grad = g.createRadialGradient(d.x, d.y, 0, d.x, d.y, d.r);
+    grad.addColorStop(0,    `hsla(${d.hue|0},${d.sat|0}%,${(d.lum+20)|0}%,${a})`);
+    grad.addColorStop(0.3,  `hsla(${d.hue|0},${d.sat|0}%,${d.lum|0}%,${a * 0.7})`);
+    grad.addColorStop(0.65, `hsla(${d.hue|0},${(d.sat*0.8)|0}%,${(d.lum*0.7)|0}%,${a * 0.3})`);
+    grad.addColorStop(1,    `hsla(${d.hue|0},${(d.sat*0.5)|0}%,${(d.lum*0.4)|0}%,0)`);
+
+    g.fillStyle = grad;
+    g.beginPath();
+    g.arc(d.x, d.y, d.r, 0, Math.PI * 2);
+    g.fill();
+  }
+
+  g.globalCompositeOperation = 'source-over';
+  g.globalAlpha = 1;
+  hue = (hue + 0.01) % 360;
+}
+
+function startVis() {
+  visRunning = true;
+  drops.length = 0;
+  canvasAngle = 0;
+  g.fillStyle = '#000'; g.fillRect(0,0,W,H);
+  lastFrame = performance.now();
+  requestAnimationFrame(renderLoop);
+}
+
+function stopVis() {
+  visRunning = false;
+  drops.length = 0;
+  canvasAngle = 0;
+  g.fillStyle = '#000'; g.fillRect(0,0,W,H);
+}
+
+// ═══════════════════════════════════════════════════════════════════
+// AUDIO — hall reverb + chorus + compressor
+// ═══════════════════════════════════════════════════════════════════
+let audioCtx=null, masterGain, reverbNode, reverbSend, dryBus,
+    chorusL, chorusR, chorusLFO;
+let panners = [];
+
+function buildIR(ctx) {
+  const sr=ctx.sampleRate, len=Math.floor(sr*3.2);
+  const ir=ctx.createBuffer(2,len,sr);
+  for (let ch=0;ch<2;ch++){
+    const d=ir.getChannelData(ch);
+    for(let i=0;i<len;i++) d[i]=(Math.random()*2-1)*Math.pow(1-i/len,2.0);
+    for(let i=2;i<len;i++) d[i]=d[i]*0.38+d[i-1]*0.37+d[i-2]*0.25;
+  }
+  return ir;
+}
+
+function setupAudio(ctx) {
+  masterGain=ctx.createGain(); masterGain.gain.value=0.26;
+
+  const comp=ctx.createDynamicsCompressor();
+  comp.threshold.value=-18; comp.knee.value=6; comp.ratio.value=4;
+  comp.attack.value=0.004;  comp.release.value=0.18;
+
+  const lim=ctx.createDynamicsCompressor();
+  lim.threshold.value=-2; lim.knee.value=0; lim.ratio.value=20;
+  lim.attack.value=0.001;  lim.release.value=0.05;
+
+  const shelf=ctx.createBiquadFilter();
+  shelf.type='highshelf'; shelf.frequency.value=3800; shelf.gain.value=-4;
+
+  reverbNode=ctx.createConvolver(); reverbNode.buffer=buildIR(ctx);
+  reverbSend=ctx.createGain(); reverbSend.gain.value=0.42;
+  dryBus=ctx.createGain();    dryBus.gain.value=1.0;
+
+  chorusL=ctx.createDelay(0.05); chorusL.delayTime.value=0.022;
+  chorusR=ctx.createDelay(0.05); chorusR.delayTime.value=0.028;
+  const cLG=ctx.createGain(); cLG.gain.value=0.13;
+  const cRG=ctx.createGain(); cRG.gain.value=0.13;
+  const mgr=ctx.createChannelMerger(2);
+  chorusL.connect(cLG); cLG.connect(mgr,0,0);
+  chorusR.connect(cRG); cRG.connect(mgr,0,1);
+  mgr.connect(masterGain);
+
+  chorusLFO=ctx.createOscillator(); chorusLFO.frequency.value=0.35;
+  const lL=ctx.createGain(); lL.gain.value=0.004;
+  const lR=ctx.createGain(); lR.gain.value=0.005;
+  chorusLFO.connect(lL); lL.connect(chorusL.delayTime);
+  chorusLFO.connect(lR); lR.connect(chorusR.delayTime);
+  chorusLFO.start();
+
+  masterGain.connect(shelf);
+  shelf.connect(comp); comp.connect(lim);
+  lim.connect(dryBus);     dryBus.connect(ctx.destination);
+  lim.connect(reverbSend); reverbSend.connect(reverbNode);
+  reverbNode.connect(ctx.destination);
+
+  // ── Stereo panners — one per voice, positions:
+  //   Voice 0 (3-loop):   slightly left   -0.35
+  //   Voice 1 (8-loop):   slightly right  +0.40
+  //   Voice 2 (11-loop):  center-left     -0.15
+  //   Voice 3 (cantus):   far left        -0.65
+  //   Voice 4 (descant):  far right       +0.65
+  const PAN_POSITIONS = [-0.70, 0.70, -0.50, -0.20, 0.20, 0.30];
+  panners = PAN_POSITIONS.map(pos => {
+    const p = ctx.createStereoPanner();
+    p.pan.value = pos;
+    p.connect(masterGain);
+    return p;
+  });
+}
+
+// ── FM organ voice — 4 drawbar operators ──
+const DB_RATIOS = [1, 2, 3, 4];
+const DB_LEVELS = [1.0, 0.50, 0.28, 0.14];
+const V_VOLS    = [0.13, 0.11, 0.09];
+
+function fireNote(time, freq, vi, durSec) {
+  const ctx=audioCtx, vol=V_VOLS[vi];
+  const atk=Math.min(0.025, durSec*0.08);
+  const dec=durSec*0.78;
+  const rel=durSec*0.55;
+  const end=time+atk+dec+rel+0.12;
+
+  const bus=ctx.createGain();
+  bus.gain.setValueAtTime(0,time);
+  bus.gain.linearRampToValueAtTime(vol, time+atk);
+  bus.gain.exponentialRampToValueAtTime(vol*0.55, time+atk+dec*0.4);
+  bus.gain.exponentialRampToValueAtTime(0.0001,   time+atk+dec+rel);
+
+  // FM modulator
+  const mod=ctx.createOscillator(); mod.type='sine';
+  mod.frequency.value=freq;
+  const mEnv=ctx.createGain();
+  mEnv.gain.setValueAtTime(0,time);
+  mEnv.gain.linearRampToValueAtTime(0.4*freq, time+atk);
+  mEnv.gain.exponentialRampToValueAtTime(Math.max(0.04*freq,0.001), time+atk+dec*0.5);
+  mEnv.gain.exponentialRampToValueAtTime(0.001, time+atk+dec+rel);
+  mod.connect(mEnv); mod.start(time); mod.stop(end);
+
+  DB_RATIOS.forEach((r,i)=>{
+    const car=ctx.createOscillator(); car.type='sine';
+    car.frequency.value=freq*r;
+    if(i>0) car.detune.value=(Math.random()-0.5)*2.5;
+    if(i===0) mEnv.connect(car.frequency);
+    const og=ctx.createGain(); og.gain.value=DB_LEVELS[i];
+    car.connect(og); og.connect(bus);
+    car.start(time); car.stop(end);
+  });
+
+  const lpf=ctx.createBiquadFilter();
+  lpf.type='lowpass'; lpf.frequency.value=Math.min(freq*11,8500); lpf.Q.value=0.5;
+  bus.connect(lpf);
+  const pan = (panners && panners[vi]) ? panners[vi] : masterGain;
+  lpf.connect(pan);
+  // Chorus taps from the panned signal for width consistency
+  lpf.connect(chorusL);
+  lpf.connect(chorusR);
+}
+
+// ═══════════════════════════════════════════════════════════════════
+// MODAL SYSTEM
+// ═══════════════════════════════════════════════════════════════════
+//
+// Three tonal centers cycle automatically:
+//
+//   Section A  — D Dorian   [0,2,3,5,7,9,10] root D2 (MIDI 38)
+//   Section B  — F Major    [0,2,4,5,7,9,11] root F2 (MIDI 41)
+//   Section A' — D Dorian   (return)
+//
+// Transition happens by sliding each voice's scale independently,
+// one voice at a time (same mutex as rhythm mutation) — so the
+// shift is gradual, not a hard cut. Voices that haven't transitioned
+// yet create a brief polytonal smear, exactly like Glass's additive
+// modulations.
+//
+// Section lengths in "alignment cycles" (multiples of LCM = 264):
+//   A : ~1.5 cycles  →  396 note-events
+//   B : ~1 cycle     →  264 note-events
+//   A': runs indefinitely
+
+const MODES = {
+  dorian: { intervals:[0,2,3,5,7,9,10], root:38, name:'D dorian' },
+  fmajor: { intervals:[0,2,4,5,7,9,11], root:41, name:'F major'  },
+};
+
+// Section plan: [modeName, noteEventCount to stay]
+const SECTIONS = [
+  ['dorian', 396],
+  ['fmajor', 264],
+  ['dorian', Infinity],
+];
+let sectionIdx    = 0;
+let sectionEvents = 0;   // note-events fired in current section
+let currentMode   = 'dorian';
+
+// Per-voice scale (each voice can be mid-transition)
+const voiceMode = ['dorian','dorian','dorian'];
+
+// Transition mutex — reuse same mutLocked flag (rhythm & modal share it)
+// When a modal transition is needed: one voice shifts per mutex window
+
+function buildScaleForMode(modeName, lo, hi) {
+  const m = MODES[modeName];
+  const s = [];
+  for (let n=lo; n<=hi; n++)
+    if (m.intervals.includes(((n - m.root) % 12 + 12) % 12)) s.push(n);
+  return s;
+}
+
+// Voice ranges — fixed, wide, overlapping by an octave
+const RANGES = [[62,88],[50,76],[38,64]]; // soprano/alto/tenor
+
+// Active scales per voice — rebuilt when voice transitions
+let SCALES = [
+  buildScaleForMode('dorian', ...RANGES[0]),
+  buildScaleForMode('dorian', ...RANGES[1]),
+  buildScaleForMode('dorian', ...RANGES[2]),
+];
+
+// Transition queue: voices waiting to shift
+// Populated when section changes; processed one-at-a-time via mutex
+const transitionQueue = []; // [{vi, targetMode}]
+
+// ── Pivot scale: the 6 notes shared between D Dorian and F Major ──
+// D Dorian has B natural; F Major has Bb. Everything else is shared.
+// During transition each voice passes through this pivot scale first,
+// avoiding the dissonant semitone clash between B and Bb.
+const PIVOT_PCS = [0,2,4,5,7,9]; // C D E F G A — shared pitch classes
+
+function buildPivotScale(lo, hi) {
+  const s = [];
+  for (let n=lo; n<=hi; n++)
+    if (PIVOT_PCS.includes(n % 12)) s.push(n);
+  return s;
+}
+
+// Each voice can be in three states: source mode, pivot, target mode
+// voiceTransition[vi] = null | 'pivot' | 'done'
+const voiceTransition = [null, null, null];
+
+function triggerModalShift(targetMode) {
+  currentMode = targetMode;
+  for (let vi=0; vi<3; vi++) {
+    if (voiceMode[vi] !== targetMode) {
+      // Two-step: first queue pivot, then target
+      transitionQueue.push({vi, targetMode, step:'pivot'});
+    }
+  }
+  // Stagger in random order — but pivot comes before full shift
+  for (let i=transitionQueue.length-1; i>0; i--) {
+    const j=Math.floor(Math.random()*(i+1));
+    [transitionQueue[i],transitionQueue[j]]=[transitionQueue[j],transitionQueue[i]];
+  }
+}
+
+function shiftVoiceMode(vi, targetMode, step) {
+  if (step === 'pivot') {
+    // Move to shared-note pivot scale — smooth the dissonance window
+    voiceTransition[vi] = 'pivot';
+    SCALES[vi] = buildPivotScale(...RANGES[vi]);
+    const maxD = SCALES[vi].length - 1;
+    MEL[vi] = MEL[vi].map(d => Math.min(d, maxD));
+    // Queue the final shift after a short delay (a few cycles)
+    // by pushing it back into the transition queue with lower priority
+    setTimeout(() => {
+      if (running) transitionQueue.push({vi, targetMode, step:'final'});
+    }, 4000 + Math.random() * 3000); // 4-7s in pivot before full shift
+  } else {
+    // Full shift to target mode
+    voiceMode[vi] = targetMode;
+    voiceTransition[vi] = null;
+    SCALES[vi] = buildScaleForMode(targetMode, ...RANGES[vi]);
+    const maxD = SCALES[vi].length - 1;
+    MEL[vi] = MEL[vi].map(d => Math.min(d, maxD));
+    hueTargets[vi] = targetMode === 'fmajor' ? 95 : 210;
+  }
+}
+
+// ── Hue targets per voice for visual modal indicator ──
+// hueTargets declared in visual section above
+
+// ═══════════════════════════════════════════════════════════════════
+// PITCH CELLS
+// ═══════════════════════════════════════════════════════════════════
+
+// Melodic cells — scale-degree indices
+// Voice 0: 3 notes  (wide root/5th/3rd)
+// Voice 1: 8 notes  (arching with returns)
+// Voice 2: 11 notes (wide spiral)
+const MEL = [
+  [0, 5, 3],
+  [0, 3, 6, 2, 8, 4, 7, 1],
+  [0,1,4,7,3,9,5,10,2,6,1],
+];
+const mpos = [0, 1, 4];
+
+function getPitch(vi) {
+  const sc=SCALES[vi], mc=MEL[vi];
+  const deg=mc[mpos[vi]%mc.length];
+  mpos[vi]++;
+  return sc[Math.min(deg, sc.length-1)];
+}
+
+// ═══════════════════════════════════════════════════════════════════
+// RHYTHM ENGINE — coprime cells 3 / 8 / 11
+// LCM(3,8,11) = 264 — alignment every 264 note-events
+// ═══════════════════════════════════════════════════════════════════
+
+function mkCell(n) {
+  return ({
+    3:  [1, 2, 1],
+    8:  [1,1,2,1,1,2,1,2],
+    11: [2,1,1,2,1,1,1,2,1,1,1],
+  })[n].slice();
+}
+
+const vr = [
+  { cell:mkCell(3),  pos:0, tl:0, cc:0 },
+  { cell:mkCell(8),  pos:0, tl:2, cc:0 },
+  { cell:mkCell(11), pos:0, tl:6, cc:0 },
+];
+
+// ── Single mutex covers both rhythm mutation AND modal transitions ──
+let mutLocked=false, mutTimer=0;
+const MUT_LOCK=16;
+
+function mutate(vi) {
+  const cell=vr[vi].cell;
+  const p=Math.floor(Math.random()*cell.length);
+  cell[p]=cell[p]===1?2:1;
+  const mc=MEL[vi], maxD=SCALES[vi].length-1;
+  const mp=Math.floor(Math.random()*mc.length);
+  mc[mp]=Math.max(0, Math.min(maxD, mc[mp]+(Math.random()<0.5?1:-1)));
+}
+
+// ═══════════════════════════════════════════════════════════════════
+// SCHEDULER
+// ═══════════════════════════════════════════════════════════════════
+let BPM=80;
+const td=()=>60/BPM/4;
+let running=false, schedTimer=null, nxt=0;
+let totalNoteEvents=0;
+const vq=[];
+
+function scheduler() {
+  if(!running) return;
+  while(nxt < audioCtx.currentTime+0.14) {
+
+    // Mutex tick
+    if(mutLocked){ mutTimer--; if(mutTimer<=0) mutLocked=false; }
+
+    // Process one pending modal transition if mutex free
+    if(!mutLocked && transitionQueue.length>0) {
+      const {vi, targetMode, step} = transitionQueue.shift();
+      mutLocked=true; mutTimer=MUT_LOCK*2;
+      shiftVoiceMode(vi, targetMode, step || 'final');
+    }
+
+    for(let vi=0;vi<3;vi++) {
+      const v=vr[vi];
+      if(v.tl>0){ v.tl--; continue; }
+
+      const dur    = v.cell[v.pos];
+      const isLast = v.pos===v.cell.length-1;
+      v.pos=(v.pos+1)%v.cell.length;
+      v.tl=dur-1;
+
+      // Rhythm mutation on cycle completion (only if no transition pending)
+      if(isLast) {
+        v.cc++;
+        if(v.cc>=4 && !mutLocked && transitionQueue.length===0) {
+          mutLocked=true; mutTimer=MUT_LOCK;
+          mutate(vi); v.cc=0;
+        }
+      }
+
+      const midi   = getPitch(vi);
+      const durSec = dur*td();
+      const freq   = 440*Math.pow(2,(midi-69)/12);
+      fireNote(nxt, freq, vi, durSec);
+      vq.push({time:nxt, vi, midi, dur, mode:voiceMode[vi]});
+      totalNoteEvents++;
+    }
+
+    // Check section boundary
+    sectionEvents++;
+    const sec = SECTIONS[sectionIdx];
+    if(sectionEvents >= sec[1] && sectionIdx < SECTIONS.length-1) {
+      sectionIdx++;
+      sectionEvents=0;
+      triggerModalShift(SECTIONS[sectionIdx][0]);
+    }
+
+    nxt+=td();
+  }
+}
+
+// Drain visual queue
+function drainVQ() {
+  if(!running) return;
+  requestAnimationFrame(drainVQ);
+  if(!audioCtx) return;
+  const now=audioCtx.currentTime;
+  while(vq.length && vq[0].time<=now+0.015) {
+    const {vi,midi,dur,mode}=vq.shift();
+    noteKick(vi,midi,dur);
+    // Nudge hue toward voice's target
+    hue += (hueTargets[vi] - hue) * 0.015;
+  }
+}
+
+// ═══════════════════════════════════════════════════════════════════
+// CANTUS FIRMUS — 4th voice, descending, enters at ~20s, fades ~60s
+// ═══════════════════════════════════════════════════════════════════
+//
+// A slow descending melody in the tenor register (D3–D4), one note
+// every 4–6 seconds. Notes chosen to be consonant intervals (3rd, 5th,
+// 6th, octave) with the current pitch centre of the three loop voices.
+// Entire voice fades in over 3s, then fades out over 8s after ~60s.
+//
+// Uses a separate, softer FM voice — fewer harmonics, slower attack,
+// more reverb send to sit behind the loops.
+
+// Descending D Dorian scale from D4 down to D2
+const CF_SCALE_DORIAN = [62,60,57,55,53,52,50,48,45,43,41,38]; // D4→D2 dorian
+const CF_SCALE_FMAJOR = [65,64,62,60,57,55,53,52,50,48,46,41]; // F4→F2 major
+
+let cfRunning    = false;
+let cfTimeout    = null;
+let cfInterval   = null;
+let cfGainNode   = null;   // master gain for cantus — we automate this for fade
+let cfScalePos   = 0;
+let cfActive     = false;
+
+function getCFScale() {
+  // Use whichever mode the majority of voices are in
+  const fCount = voiceMode.filter(m => m === 'fmajor').length;
+  return fCount >= 2 ? CF_SCALE_FMAJOR : CF_SCALE_DORIAN;
+}
+
+function fireCFNote(midi, durSec, gainNode) {
+  const ctx  = audioCtx;
+  const freq = 440 * Math.pow(2, (midi - 69) / 12);
+  const atk  = 0.6;   // very slow attack — enters like a held breath
+  const rel  = durSec * 0.7;
+  const end  = audioCtx.currentTime + atk + durSec + rel + 0.2;
+  const now  = audioCtx.currentTime;
+
+  const bus = ctx.createGain();
+  bus.gain.setValueAtTime(0, now);
+  bus.gain.linearRampToValueAtTime(1.0, now + atk);
+  bus.gain.setValueAtTime(1.0, now + atk + durSec * 0.6);
+  bus.gain.exponentialRampToValueAtTime(0.0001, now + atk + durSec + rel);
+
+  // Simpler FM than the loops — just fundamental + one octave, very pure
+  const mod = ctx.createOscillator(); mod.type = 'sine';
+  mod.frequency.value = freq;
+  const mEnv = ctx.createGain();
+  mEnv.gain.setValueAtTime(0, now);
+  mEnv.gain.linearRampToValueAtTime(0.15 * freq, now + atk);
+  mEnv.gain.exponentialRampToValueAtTime(0.001, now + atk + durSec);
+  mod.connect(mEnv); mod.start(now); mod.stop(end);
+
+  [1, 2].forEach((r, i) => {
+    const car = ctx.createOscillator(); car.type = 'sine';
+    car.frequency.value = freq * r;
+    if (i === 0) mEnv.connect(car.frequency);
+    const og = ctx.createGain(); og.gain.value = i === 0 ? 1.0 : 0.3;
+    car.connect(og); og.connect(bus);
+    car.start(now); car.stop(end);
+  });
+
+  const lpf = ctx.createBiquadFilter();
+  lpf.type = 'lowpass'; lpf.frequency.value = freq * 6; lpf.Q.value = 0.4;
+  bus.connect(lpf);
+  lpf.connect(gainNode); // route through the CF master gain (for fade)
+}
+
+function nextCFNote() {
+  if (!cfActive || !audioCtx) return;
+
+  const scale = getCFScale();
+  // Step down — wrap back to top when we reach the bottom
+  const midi  = scale[cfScalePos % scale.length];
+  cfScalePos++;
+
+  // Duration: 4–6 seconds, longer on lower notes
+  const durSec = 4.5 + (cfScalePos % 3) * 0.8;
+  fireCFNote(midi, durSec, cfGainNode);
+
+  // Schedule next note — stagger slightly so they overlap a little
+  const nextIn = (durSec * 0.85) * 1000;
+  cfInterval = setTimeout(nextCFNote, nextIn);
+}
+
+function startCantus() {
+  if (!audioCtx || cfActive) return;
+  cfActive   = true;
+  cfScalePos = 0;
+
+  // Create a dedicated gain node for the whole cantus voice
+  cfGainNode = audioCtx.createGain();
+  cfGainNode.gain.setValueAtTime(0, audioCtx.currentTime);
+  cfGainNode.gain.linearRampToValueAtTime(0.18, audioCtx.currentTime + 3); // 3s fade in
+
+  // Route through panner[3] (far left) then into master chain
+  const cfPan = (panners && panners[3]) ? panners[3] : masterGain;
+  const cfReverb = audioCtx.createGain(); cfReverb.gain.value = 0.55;
+  cfGainNode.connect(cfPan);
+  cfGainNode.connect(cfReverb); cfReverb.connect(reverbNode);
+
+  // Start playing immediately
+  nextCFNote();
+
+  // Fade out and stop after 60 seconds
+  cfTimeout = setTimeout(() => {
+    if (!cfGainNode || !audioCtx) return;
+    cfGainNode.gain.setValueAtTime(cfGainNode.gain.value, audioCtx.currentTime);
+    cfGainNode.gain.linearRampToValueAtTime(0, audioCtx.currentTime + 8); // 8s fade out
+    setTimeout(() => {
+      cfActive = false;
+      clearTimeout(cfInterval);
+      cfInterval = null;
+    }, 8500);
+  }, 60000);
+}
+
+function stopCantus() {
+  cfActive = false;
+  clearTimeout(cfTimeout);
+  clearTimeout(cfInterval);
+  cfTimeout = null; cfInterval = null; cfGainNode = null;
+}
+
+// ═══════════════════════════════════════════════════════════════════
+// DESCANT — 5th voice, high soprano, ascending, enters ~90s
+// ═══════════════════════════════════════════════════════════════════
+//
+// Mirror of the cantus firmus but inverted:
+//   — Ascends instead of descends
+//   — Sits a 10th above the loops (D5–D7 range)
+//   — Even slower notes: 6–9 seconds each
+//   — More overtones than the cantus — brighter, airier timbre
+//   — Pure sine fundamental + slight FM shimmer only
+//   — Fades in over 5s, plays ~60s, fades out over 10s
+//   — Notes slightly irregular in duration — feels like breath
+
+// Ascending D Dorian from D5 upward
+const DC_SCALE_DORIAN = [74,76,77,79,81,83,84,86,88,89]; // D5→A6 dorian
+const DC_SCALE_FMAJOR = [77,79,81,82,84,86,88,89,91,93]; // F5→F7 major
+
+let dcActive   = false;
+let dcGainNode = null;
+let dcInterval = null;
+let dcTimeout  = null;
+let dcPos      = 0;
+
+function getDCScale() {
+  const fCount = voiceMode.filter(m => m === 'fmajor').length;
+  return fCount >= 2 ? DC_SCALE_FMAJOR : DC_SCALE_DORIAN;
+}
+
+function fireDCNote(midi, durSec, gainNode) {
+  if (!audioCtx) return;
+  const ctx  = audioCtx;
+  const freq = 440 * Math.pow(2, (midi - 69) / 12);
+  const atk  = 1.2;   // very slow — floats in
+  const rel  = durSec * 0.9;
+  const end  = audioCtx.currentTime + atk + durSec + rel + 0.3;
+  const now  = audioCtx.currentTime;
+
+  const bus = ctx.createGain();
+  bus.gain.setValueAtTime(0, now);
+  bus.gain.linearRampToValueAtTime(1.0, now + atk);
+  bus.gain.setValueAtTime(1.0, now + atk + durSec * 0.5);
+  bus.gain.exponentialRampToValueAtTime(0.0001, now + atk + durSec + rel);
+
+  // Very light FM — just a whisper of modulation for air
+  const mod = ctx.createOscillator(); mod.type = 'sine';
+  mod.frequency.value = freq * 2; // mod at octave — keeps it clean
+  const mEnv = ctx.createGain();
+  mEnv.gain.setValueAtTime(0, now);
+  mEnv.gain.linearRampToValueAtTime(0.06 * freq, now + atk);
+  mEnv.gain.exponentialRampToValueAtTime(0.001, now + atk + durSec * 0.7);
+  mod.connect(mEnv); mod.start(now); mod.stop(end);
+
+  // Three partials — fundamental bright, octave soft, high partial very faint
+  [[1, 1.0], [2, 0.18], [3, 0.06]].forEach(([r, lv], i) => {
+    const car = ctx.createOscillator(); car.type = 'sine';
+    car.frequency.value = freq * r;
+    if (i > 0) car.detune.value = (Math.random() - 0.5) * 1.5; // barely detuned
+    if (i === 0) mEnv.connect(car.frequency);
+    const og = ctx.createGain(); og.gain.value = lv;
+    car.connect(og); og.connect(bus);
+    car.start(now); car.stop(end);
+  });
+
+  // High-pass to keep it airy — cut low mud
+  const hpf = ctx.createBiquadFilter();
+  hpf.type = 'highpass'; hpf.frequency.value = freq * 0.8; hpf.Q.value = 0.3;
+
+  // Gentle low-pass ceiling
+  const lpf = ctx.createBiquadFilter();
+  lpf.type = 'lowpass'; lpf.frequency.value = Math.min(freq * 8, 14000); lpf.Q.value = 0.4;
+
+  bus.connect(hpf); hpf.connect(lpf); lpf.connect(gainNode);
+}
+
+function nextDCNote() {
+  if (!dcActive || !audioCtx) return;
+
+  const scale  = getDCScale();
+  const midi   = scale[dcPos % scale.length];
+  dcPos++;
+
+  // Longer, more irregular durations than the cantus — 6 to 9s
+  const durSec = 6.0 + (dcPos % 4) * 0.9;
+  fireDCNote(midi, durSec, dcGainNode);
+
+  // Next note comes in before this one fully ends — slight overlap
+  const nextIn = (durSec * 0.78) * 1000;
+  dcInterval = setTimeout(nextDCNote, nextIn);
+}
+
+function startDescant() {
+  if (!audioCtx || dcActive) return;
+  dcActive = true;
+  dcPos    = 0;
+
+  dcGainNode = audioCtx.createGain();
+  dcGainNode.gain.setValueAtTime(0, audioCtx.currentTime);
+  dcGainNode.gain.linearRampToValueAtTime(0.09, audioCtx.currentTime + 5); // slow 5s fade in — lower in mix
+
+  // Route through panner[4] (far right) then into master chain
+  const dcPan = (panners && panners[4]) ? panners[4] : masterGain;
+  const dcRev = audioCtx.createGain(); dcRev.gain.value = 0.7;
+  dcGainNode.connect(dcPan);
+  dcGainNode.connect(dcRev);  dcRev.connect(reverbNode);
+
+  nextDCNote();
+
+  // Fade out after 60 seconds, over 10 seconds
+  // Then begin the interleaving cycle (low re-enters, then they overlap more each time)
+  dcTimeout = setTimeout(() => {
+    if (!dcGainNode || !audioCtx) return;
+    dcGainNode.gain.setValueAtTime(dcGainNode.gain.value, audioCtx.currentTime);
+    dcGainNode.gain.linearRampToValueAtTime(0, audioCtx.currentTime + 10);
+    setTimeout(() => {
+      dcActive = false;
+      clearTimeout(dcInterval);
+      dcInterval = null;
+      // Kick off the interleaving chain — low enters 2s after this descant ends
+      if (running) scheduleNextLow(2000);
+    }, 10500);
+  }, 60000);
+}
+
+
+// ═══════════════════════════════════════════════════════════════════
+// MEZZO — 6th voice, mid-high, slightly more active, enters ~155s
+// ═══════════════════════════════════════════════════════════════════
+//
+// Sits between the loops (D4–D5) and the descant (D5–D7).
+// Notes 3.5–5s — more active than descant but still deeply legato.
+// Moves in a gentle arc: up a few degrees, then back down, cycling.
+// Timbre: richer than the descant — 4 partials with slightly more FM.
+// Panned slightly right of centre (+0.30), distinct from all others.
+
+const MZ_SCALE_DORIAN = [62,64,65,67,69,71,72,74,76,77]; // D4–F5 dorian
+const MZ_SCALE_FMAJOR = [65,67,69,70,72,74,76,77,79,81]; // F4–A5 major
+
+let mzActive   = false;
+let mzGainNode = null;
+let mzInterval = null;
+let mzTimeout  = null;
+let mzPos      = 0;
+let mzDir      = 1;  // 1 = ascending, -1 = descending arc
+
+function getMZScale() {
+  const fCount = voiceMode.filter(m => m === 'fmajor').length;
+  return fCount >= 2 ? MZ_SCALE_FMAJOR : MZ_SCALE_DORIAN;
+}
+
+function fireMZNote(midi, durSec, gainNode) {
+  if (!audioCtx) return;
+  const ctx  = audioCtx;
+  const freq = 440 * Math.pow(2, (midi - 69) / 12);
+  const atk  = 0.5;   // slightly crisper than descant but still gentle
+  const rel  = durSec * 0.8;
+  const end  = audioCtx.currentTime + atk + durSec + rel + 0.2;
+  const now  = audioCtx.currentTime;
+
+  const bus = ctx.createGain();
+  bus.gain.setValueAtTime(0, now);
+  bus.gain.linearRampToValueAtTime(1.0, now + atk);
+  bus.gain.setValueAtTime(1.0, now + atk + durSec * 0.55);
+  bus.gain.exponentialRampToValueAtTime(0.0001, now + atk + durSec + rel);
+
+  // Slightly richer FM than descant — organ-adjacent but lighter
+  const mod = ctx.createOscillator(); mod.type = 'sine';
+  mod.frequency.value = freq;
+  const mEnv = ctx.createGain();
+  mEnv.gain.setValueAtTime(0, now);
+  mEnv.gain.linearRampToValueAtTime(0.18 * freq, now + atk);
+  mEnv.gain.exponentialRampToValueAtTime(0.001, now + atk + durSec * 0.6);
+  mod.connect(mEnv); mod.start(now); mod.stop(end);
+
+  // 4 partials — more body than the airy descant
+  [[1,1.0],[2,0.35],[3,0.12],[4,0.05]].forEach(([r,lv],i) => {
+    const car = ctx.createOscillator(); car.type = 'sine';
+    car.frequency.value = freq * r;
+    if (i > 0) car.detune.value = (Math.random()-0.5)*2;
+    if (i === 0) mEnv.connect(car.frequency);
+    const og = ctx.createGain(); og.gain.value = lv;
+    car.connect(og); og.connect(bus);
+    car.start(now); car.stop(end);
+  });
+
+  const lpf = ctx.createBiquadFilter();
+  lpf.type = 'lowpass'; lpf.frequency.value = Math.min(freq*9, 12000); lpf.Q.value = 0.4;
+  bus.connect(lpf); lpf.connect(gainNode);
+}
+
+function nextMZNote() {
+  if (!mzActive || !audioCtx) return;
+
+  const scale = getMZScale();
+  const midi  = scale[Math.max(0, Math.min(mzPos, scale.length-1))];
+
+  // Arc motion: climb 6 steps up then reverse
+  mzPos += mzDir;
+  if (mzPos >= scale.length - 1) mzDir = -1;
+  if (mzPos <= 0)                 mzDir =  1;
+
+  // 3.5–5s — more active than descant (6–9s) but still legato
+  const durSec = 3.5 + (Math.abs(mzPos) % 4) * 0.4;
+  fireMZNote(midi, durSec, mzGainNode);
+
+  const nextIn = (durSec * 0.82) * 1000;
+  mzInterval = setTimeout(nextMZNote, nextIn);
+}
+
+function startMezzo() {
+  if (!audioCtx || mzActive) return;
+  mzActive = true;
+  mzPos    = 3; // start mid-range
+  mzDir    = 1;
+
+  mzGainNode = audioCtx.createGain();
+  mzGainNode.gain.setValueAtTime(0, audioCtx.currentTime);
+  mzGainNode.gain.linearRampToValueAtTime(0.11, audioCtx.currentTime + 4);
+
+  const mzPan = (panners && panners[5]) ? panners[5] : masterGain;
+  const mzRev = audioCtx.createGain(); mzRev.gain.value = 0.5;
+  const mzDry = audioCtx.createGain(); mzDry.gain.value = 0.7;
+  mzGainNode.connect(mzPan);
+  mzGainNode.connect(mzRev); mzRev.connect(reverbNode);
+
+  nextMZNote();
+
+  // Plays 60s then fades over 8s — then loops back in after a gap
+  mzTimeout = setTimeout(() => {
+    if (!mzGainNode || !audioCtx) return;
+    mzGainNode.gain.setValueAtTime(mzGainNode.gain.value, audioCtx.currentTime);
+    mzGainNode.gain.linearRampToValueAtTime(0, audioCtx.currentTime + 8);
+    setTimeout(() => {
+      mzActive = false;
+      clearTimeout(mzInterval);
+      mzInterval = null;
+      // Re-enter after a rest, staying in the texture indefinitely
+      if (running) mzTimeout = setTimeout(startMezzo, 20000 + Math.random()*15000);
+    }, 8500);
+  }, 60000);
+}
+
+function stopMezzo() {
+  mzActive = false;
+  clearTimeout(mzTimeout);
+  clearTimeout(mzInterval);
+  mzTimeout = null; mzInterval = null; mzGainNode = null;
+}
+function stopDescant() {
+  dcActive = false;
+  clearTimeout(dcTimeout);
+  clearTimeout(dcInterval);
+  dcTimeout = null; dcInterval = null; dcGainNode = null;
+}
+
+// ═══════════════════════════════════════════════════════════════════
+// INTERLEAVING SYSTEM — voices start alternating then overlap more
+// each cycle until they blend into simultaneous singing
+// ═══════════════════════════════════════════════════════════════════
+//
+// Schedule (all times relative to first descant ending ~150s):
+//
+//  Cycle | Low starts after descant ends | High starts after low ends
+//  ------+------------------------------+--------------------------
+//    2   | +2s  (strict turn-taking)    | -10s (slight dovetail)
+//    3   | -15s (low overlaps high end) | -20s (growing overlap)
+//    4   | -25s (clearly simultaneous)  | -30s (fully interleaved)
+//    5+  | -35s (singing together)      | -35s (merged)
+//
+// Each voice has a PLAY_DURATION (~60s) and FADE_OUT (~8-10s).
+// The overlap offset is how many ms BEFORE the previous voice ends
+// the next one enters. Negative = early entry = overlap.
+
+// Full cycle: converge → peak overlap → diverge → back to strict alternation
+// Then repeats from the beginning infinitely.
+// Each entry: [lowOffset_ms, highOffset_ms]
+//   positive = ms after previous voice ends (gap / strict turn)
+//   negative = ms before previous voice ends (overlap / dovetail)
+const INTERLEAVE = [
+  [ 2000,  -10000],   // coming together: slight dovetail
+  [-15000,  -20000],   // more overlap
+  [-25000,  -30000],   // clearly simultaneous
+  [-38000,  -38000],   // peak: fully merged
+  [-38000,  -38000],   // hold at peak one cycle
+  [-25000,  -28000],   // pulling apart
+  [-14000,  -10000],   // further apart
+  [  2000,    2000],   // strict alternation again — cycle resets
+];
+// After the last entry, interleaveStep wraps → infinite loop
+
+let interleaveStep = 0;
+let ilLowTimeout   = null;
+let ilHighTimeout  = null;
+
+// Duration each voice plays before starting its fade (ms)
+const LOW_PLAY_MS  = 60000;
+const HIGH_PLAY_MS = 60000;
+const LOW_FADE_MS  = 8000;
+const HIGH_FADE_MS = 10000;
+
+// Schedule the next low voice entry, overlapping by offsetMs
+// (negative offsetMs = enter that many ms before the high voice ends)
+function scheduleNextLow(offsetMs) {
+  ilLowTimeout = setTimeout(() => {
+    if (!running || !audioCtx) return;
+    startCantus();
+    // After low plays + fades, schedule next high
+    const step = interleaveStep % INTERLEAVE.length;
+    const nextHighOffset = INTERLEAVE[step][1];
+    const delayToNextHigh = LOW_PLAY_MS + LOW_FADE_MS + nextHighOffset;
+    interleaveStep++;
+    scheduleNextHigh(Math.max(500, delayToNextHigh));
+  }, Math.max(100, offsetMs));
+}
+
+function scheduleNextHigh(offsetMs) {
+  ilHighTimeout = setTimeout(() => {
+    if (!running || !audioCtx) return;
+    startDescant();
+    // After high plays + fades, schedule next low
+    const step = interleaveStep % INTERLEAVE.length;
+    const nextLowOffset = INTERLEAVE[step][0];
+    const delayToNextLow = HIGH_PLAY_MS + HIGH_FADE_MS + nextLowOffset;
+    scheduleNextLow(Math.max(500, delayToNextLow));
+  }, Math.max(100, offsetMs));
+}
+
+function stopInterleaving() {
+  clearTimeout(ilLowTimeout);
+  clearTimeout(ilHighTimeout);
+  ilLowTimeout = null; ilHighTimeout = null;
+  interleaveStep = 0;
+}
+
+// ═══════════════════════════════════════════════════════════════════
+// TRANSPORT
+// ═══════════════════════════════════════════════════════════════════
+function toggle() {
+  const btn=document.getElementById('btn');
+  if(running) {
+    running=false;
+    clearInterval(schedTimer);
+    stopCantus();
+    stopDescant();
+    stopMezzo();
+    stopInterleaving();
+    try{chorusLFO.stop();}catch(e){}
+    audioCtx.close(); audioCtx=null;
+    stopVis();
+    btn.textContent='start'; btn.classList.remove('live');
+  } else {
+    audioCtx=new AudioContext();
+    setupAudio(audioCtx);
+
+    // Reset everything
+    vr[0]={cell:mkCell(3), pos:0,tl:0,cc:0};
+    vr[1]={cell:mkCell(8), pos:0,tl:2,cc:0};
+    vr[2]={cell:mkCell(11),pos:0,tl:6,cc:0};
+    mpos[0]=0; mpos[1]=1; mpos[2]=4;
+    mutLocked=false; mutTimer=0;
+    transitionQueue.length=0;
+    sectionIdx=0; sectionEvents=0; totalNoteEvents=0;
+    currentMode='dorian';
+    voiceMode[0]='dorian'; voiceMode[1]='dorian'; voiceMode[2]='dorian';
+    SCALES[0]=buildScaleForMode('dorian',...RANGES[0]);
+    SCALES[1]=buildScaleForMode('dorian',...RANGES[1]);
+    SCALES[2]=buildScaleForMode('dorian',...RANGES[2]);
+    hueTargets[0]=hueTargets[1]=hueTargets[2]=210;
+    vq.length=0;
+
+    nxt=audioCtx.currentTime+0.05;
+    running=true;
+    schedTimer=setInterval(scheduler,25);
+    startVis();
+    drainVQ();
+    // Cantus firmus enters after 20 seconds
+    cfTimeout = setTimeout(startCantus, 20000);
+    // Descant enters after cantus finishes (~90 seconds)
+    dcTimeout = setTimeout(startDescant, 90000);
+    // Mezzo (6th voice) enters after first descant finishes (~155s)
+    mzTimeout = setTimeout(startMezzo, 155000);
+    btn.textContent='stop'; btn.classList.add('live');
+  }
+}
+</script>
+</body>
+</html>
